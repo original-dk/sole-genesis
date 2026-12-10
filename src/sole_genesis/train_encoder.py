@@ -1,5 +1,6 @@
 import json
 from itertools import accumulate
+from time import monotonic
 
 import numpy as np
 import torch
@@ -9,7 +10,7 @@ from torch.utils.checkpoint import checkpoint
 from .affordance import binary_metrics, label_logits, label_model, nominal_touchdown
 from .checkpoints import load_checkpoint, save_checkpoint
 from .encoder import Encoder, relative_motion, sample_map
-from .sensors import TerrainSensors, uniform
+from .sensors import LIDAR_PHASE_COUNT, TerrainSensors, uniform
 from .terrain import MAP_SHAPE, rotate_xy
 
 
@@ -102,22 +103,24 @@ def make_walk(terrain, batch, steps, sites=None, stance_height=None):
     return walk
 
 
-def sequence_loss(encoder, label, terrain, sensors, batch, steps, moving, num_queries):
+def sequence_loss(encoder, label, terrain, sensors, batch, steps, moving, num_queries, *, bf16=False):
     poses = make_walk(terrain, batch, steps)
     memory = torch.zeros(batch, encoder.width, *MAP_SHAPE, device=terrain.device)
-    phases = torch.randint(0, 10_000, (batch,), device=terrain.device)
+    phases = torch.randint(0, LIDAR_PHASE_COUNT, (batch,), device=terrain.device)
     losses = []
     for index, pose in enumerate(poses):
         motion = relative_motion(poses[max(0, index - 1)], pose)
         voxels = sensors.voxels(pose, motion, phases + index * sensors.lidar_rays, moving=moving)
         gyro = motion[:, 2] + torch.randn_like(motion[:, 2]) * 0.01
-        memory, predicted_motion, height, log_variance, features = checkpoint(
-            encoder,
-            voxels,
-            memory,
-            gyro,
-            use_reentrant=False,
-        )
+        with torch.autocast(terrain.device.type, dtype=torch.bfloat16, enabled=bf16):
+            memory, predicted_motion, height, log_variance, features = checkpoint(
+                encoder,
+                voxels,
+                memory,
+                gyro,
+                use_reentrant=False,
+                preserve_rng_state=False,
+            )
         with torch.no_grad():
             xy = pose[:, None, None, :2] + rotate_xy(encoder.grid[None], pose[:, None, None, 2])
             height_target = (terrain.heights(xy) - pose[:, None, None, 3]).clamp(-1, 1)
@@ -134,7 +137,9 @@ def sequence_loss(encoder, label, terrain, sensors, batch, steps, moving, num_qu
             target = label_logits(
                 label, terrain, sites, yaw + pose[:, 2:3], pose[:, 3:4], touchdown
             ).sigmoid()
-        logits = encoder.logits(features.flatten(2).transpose(1, 2)[:, indices], yaw, touchdown)
+        with torch.autocast(terrain.device.type, dtype=torch.bfloat16, enabled=bf16):
+            logits = encoder.logits(features.flatten(2).transpose(1, 2)[:, indices], yaw, touchdown)
+        height, log_variance, logits = height.float(), log_variance.float(), logits.float()
         squared_error = (height.detach() - height_target).square()
         uncertainty_loss = 0.5 * (squared_error * (-log_variance).exp() + log_variance).mean()
         loss = (
@@ -149,8 +154,16 @@ def sequence_loss(encoder, label, terrain, sensors, batch, steps, moving, num_qu
 
 def train_encoder(args, terrain):
     label = load_labels(args.label, args.device)
-    sensors = TerrainSensors(terrain, args.lidar_rays, args.depth_shape)
+    sensors = TerrainSensors(terrain, args.lidar_rays, args.depth_shape, lidar_sweeps=args.sweeps)
     encoder = Encoder(args.width).to(args.device)
+    bf16 = (
+        args.precision == "auto"
+        and args.device.type == "cuda"
+        and torch.cuda.is_bf16_supported(including_emulation=False)
+    )
+    if bf16:
+        encoder.to(memory_format=torch.channels_last)
+    phase = 2 if args.resume else 1
     if args.resume:
         previous = load_checkpoint(args.resume, "encoder", args.device)
         if previous["width"] != args.width or previous["phase"] != 1:
@@ -159,13 +172,38 @@ def train_encoder(args, terrain):
     lr = args.lr if args.lr is not None else (3e-4 if args.resume else 1e-3)
     optimizer = torch.optim.AdamW(encoder.parameters(), lr=lr)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.steps)
-    for step in range(args.steps):
+    print(
+        f"encoder phase={phase} device={args.device} steps={args.steps} batch={args.batch} "
+        f"micro_batch={args.micro_batch} sweeps={args.sweeps} lidar_rays={args.lidar_rays} "
+        f"raycast={'triton' if sensors.trace_cuda is not None else 'torch'} precision={'bf16' if bf16 else 'fp32'} "
+        f"log_every={args.log_every} save_every={args.save_every}",
+        flush=True,
+    )
+    started = last_log = monotonic()
+    for step in range(1, args.steps + 1):
+        step_started = monotonic()
         optimizer.zero_grad(set_to_none=True)
         mean_loss = 0.0
         for start in range(0, args.batch, args.micro_batch):
+            now = monotonic()
+            if now - last_log >= 30:
+                print(
+                    f"encoder phase={phase} step={step}/{args.steps} running "
+                    f"trajectories_dispatched={start}/{args.batch} elapsed_s={now - started:.1f}",
+                    flush=True,
+                )
+                last_log = now
             batch = min(args.micro_batch, args.batch - start)
             loss = sequence_loss(
-                encoder, label, terrain, sensors, batch, args.sweeps, bool(args.resume), args.queries
+                encoder,
+                label,
+                terrain,
+                sensors,
+                batch,
+                args.sweeps,
+                bool(args.resume),
+                args.queries,
+                bf16=bf16,
             )
             weighted_loss = loss * batch / args.batch
             weighted_loss.backward()
@@ -173,18 +211,24 @@ def train_encoder(args, terrain):
         torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         schedule.step()
-        if step == 0 or (step + 1) % args.save_every == 0 or step + 1 == args.steps:
+        if step == 1 or step % args.log_every == 0 or step == args.steps or monotonic() - last_log >= 30:
+            loss_value = mean_loss.item()
+            last_log = monotonic()
+            elapsed = last_log - started
             print(
-                f"encoder phase={2 if args.resume else 1} step={step + 1} loss={float(mean_loss):.6f}",
+                f"encoder phase={phase} step={step}/{args.steps} loss={loss_value:.6f} "
+                f"step_s={last_log - step_started:.2f} "
+                f"elapsed_s={elapsed:.1f} avg_s_per_step={elapsed / step:.2f}",
                 flush=True,
             )
+        if step == 1 or step % args.save_every == 0 or step == args.steps:
             save_checkpoint(
                 args.out,
                 "encoder",
                 model=encoder.state_dict(),
                 width=args.width,
-                phase=2 if args.resume else 1,
-                step=step + 1,
+                phase=phase,
+                step=step,
             )
 
 

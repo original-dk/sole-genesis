@@ -22,7 +22,7 @@
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl libgl1 libegl1 libglib2.0-0
+sudo apt-get install -y build-essential ca-certificates curl libgl1 libegl1 libglib2.0-0
 nvidia-smi
 
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -67,6 +67,21 @@ uv run --locked sole train-policy --device cuda --terrain gaps --levels 1,3,5,7,
 ```
 
 论文使用 8 个训练地形种子、21 类地形、800 万次落脚和 100 万次独立验证落脚。可以按种子、地形或难度拆分 `collect-drops`，再通过 `--drops runs/drop-shards/*.npy` 一次传入多份数据，避免为落脚数据构建大型碰撞场景。阶段 3 支持逗号分隔的多地形组合，按通过进度在每类地形内调整难度。若需要分批训练地形，使用 `--resume runs/policy.pt` 加载优化器并继续指定的迭代数，Genesis 轨迹缓存会重新采集。论文的策略训练是 8192 个并行仿真环境、每轮平均 2.5 步、每轮 2 次策略更新。实际并行数可按本机显存用 `--envs` 调整。见[论文第 3 节与附录 K](https://arxiv.org/html/2612.01397v1)。
+
+### 编码器训练进度
+
+日志默认每 10 步输出损失和平均每步用时，耗时较长时会在训练循环内额外报告进度。`--log-every 1` 可逐步打印。权重在第 1 步、每 250 步和最后一步保存，可用 `--save-every` 调整保存间隔。因此两次保存之间，权重文件的修改时间会保持原值。
+
+默认每步生成 32 条轨迹，每条包含 20 次扫描，每次扫描含 20,000 条 LiDAR 射线和 64×40 条深度射线。Ubuntu 上的 NVIDIA Ampere 及更新架构使用融合的 Triton 射线求交，首次运行会即时编译内核。支持原生 BF16 的 CUDA 设备默认使用混合精度训练编码器，地形与监督目标以 FP32 计算。启动日志会打印 `raycast` 和 `precision`，`--precision fp32` 可用于精度对照。
+
+用正式训练的默认扫描与批量参数跑 5 步。第 1 步包含首次编译，测速时看后续日志的 `step_s`。
+
+```bash
+uv run --locked sole train-encoder --device cuda --terrain train --levels 1,3,5,7,9,10 \
+  --label runs/label.pt --steps 5 --log-every 1 --out runs/encoder-speed.pt
+```
+
+以上短测试用于测速和检查显存。正式阶段 2a 使用上面的训练命令及 16,000 步配置，`--resume` 用于将正式训练的阶段 2a 权重传给阶段 2b。
 
 ## 评估命令
 

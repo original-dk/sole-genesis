@@ -1,3 +1,5 @@
+import os
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -10,6 +12,7 @@ from sole_genesis.encoder import Encoder
 from sole_genesis.robot import G1
 from sole_genesis.sensors import TerrainSensors
 from sole_genesis.terrain import MAP_SHAPE, Terrain
+from sole_genesis.train_encoder import sequence_loss
 from sole_genesis.world_model import WorldModel
 
 
@@ -89,6 +92,66 @@ class ModelTests(unittest.TestCase):
         pose = torch.zeros(1, 4)
         rays, _ = sensors.directions(pose, torch.tensor([1_000_000_000]))
         self.assertEqual(len(rays[0].unique(dim=0)), 64)
+
+    def test_encoder_bf16_sequence_backpropagates_finite_gradients(self):
+        terrain = Terrain(("gaps",), (5,), 7, self.device)
+        sensors = TerrainSensors(terrain, lidar_rays=64, depth_shape=(8, 6))
+        encoder = Encoder(8).to(memory_format=torch.channels_last)
+        label = label_model().eval().requires_grad_(False)
+        loss = sequence_loss(encoder, label, terrain, sensors, 2, 2, True, 16, bf16=True)
+        self.assertEqual(loss.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        for parameter in encoder.parameters():
+            self.assertTrue(torch.isfinite(parameter.grad).all())
+
+    def test_fused_rays_match_torch_on_heightfield(self):
+        if os.environ.get("TRITON_INTERPRET") == "1":
+            device = self.device
+        elif (
+            sys.platform == "linux"
+            and torch.cuda.is_available()
+            and torch.version.cuda is not None
+            and torch.cuda.get_device_capability()[0] >= 8
+        ):
+            device = torch.device("cuda")
+        else:
+            self.skipTest("Triton ray parity requires NVIDIA CUDA or the Triton interpreter")
+        from sole_genesis.cuda_raycast import trace_heightfield
+
+        terrain = Terrain(("gaps", "stairs_up"), (9,), 7, device)
+        sensors = TerrainSensors(terrain, lidar_rays=23, depth_shape=(8, 6))
+        x = torch.linspace(-0.2, 8.2, 23, device=device)
+        y = torch.stack((torch.full_like(x, 2.5), torch.full_like(x, 7.5)))
+        xy = torch.stack((x.expand_as(y), y), -1)
+        z = terrain.heights(xy) + 1
+        z[:, 1] -= 2  # A first hit before the second range sample.
+        directions, _ = sensors.directions(xy, torch.tensor([137, 549], device=device))
+        directions[:, 0, 2] = 0.1  # Ignore an upward ray, even when obstructed.
+        directions[:, 1, 2] = -1
+        origins = torch.cat((xy, z[..., None]), -1)
+        ref_range, ref_hit = sensors.trace_torch(xy, z, directions[..., :2], directions[..., 2])
+        ray_range, hit = trace_heightfield(
+            origins, directions, terrain.height_map, sensors.distances, terrain.spacing
+        )
+        self.assertTrue(hit.any())
+        self.assertTrue((~hit).any())
+        torch.testing.assert_close(hit, ref_hit & (directions[..., 2] < -0.035))
+        torch.testing.assert_close(ray_range[hit], ref_range[hit])
+
+        pose = torch.tensor([[2.6, 2.4, 0.3, 0.0], [3.4, 7.8, -0.5, 0.1]], device=device)
+        motion = torch.tensor([[0.08, 0.02, 0.1, 0.01], [0.09, -0.01, 0.03, -0.03]], device=device)
+        phases = torch.tensor([137, 549], device=device)
+        sensors.trace_cuda = None
+        expected = [
+            sensors.voxels(pose, motion, phases, moving=moving, noise=False) for moving in (False, True)
+        ]
+        sensors.trace_cuda = trace_heightfield
+        for moving, reference in zip((False, True), expected, strict=True):
+            with self.subTest(moving=moving):
+                torch.testing.assert_close(
+                    sensors.voxels(pose, motion, phases, moving=moving, noise=False), reference
+                )
 
 
 if __name__ == "__main__":

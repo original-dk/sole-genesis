@@ -34,7 +34,7 @@ class ConvGRU(nn.Module):
     def forward(self, scan, memory):
         reset, update = self.gates(torch.cat((scan, memory), 1)).sigmoid().chunk(2, 1)
         candidate = self.candidate(torch.cat((scan, reset * memory), 1)).tanh()
-        return memory.lerp(candidate, update)
+        return memory.lerp(candidate.to(memory.dtype), update.to(memory.dtype))
 
 
 class Encoder(nn.Module):

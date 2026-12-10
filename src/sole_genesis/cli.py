@@ -97,7 +97,15 @@ def parser():
     encoder.add_argument("--micro-batch", type=positive, default=4)
     encoder.add_argument("--queries", type=positive, default=512)
     encoder.add_argument("--width", type=positive, default=32)
-    encoder.add_argument("--save-every", type=positive, default=250)
+    encoder.add_argument(
+        "--precision", choices=("auto", "fp32"), default="auto", help="Auto uses native CUDA BF16"
+    )
+    encoder.add_argument(
+        "--log-every", type=positive, default=10, help="Optimizer steps between progress logs"
+    )
+    encoder.add_argument(
+        "--save-every", type=positive, default=250, help="Optimizer steps between checkpoints"
+    )
     encoder.add_argument("--lr", type=float)
 
     ev_encoder = commands.add_parser(
